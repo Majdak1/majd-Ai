@@ -1,6 +1,0 @@
-kind: wasmer.io/App.v0
-name: python-ws-majdak
-package: majdak1/python-ws
-locality:
-  regions:
-    - de-falkenstein
