@@ -451,16 +451,36 @@ class ProxyHandler:
                     writer.write(data[offset:])
                     await writer.drain()
 
+                # Pure-Python AEAD on a weak free host can block the event
+                # loop ~100ms+ per 64KB, starving WS ping/pong until the
+                # host proxy drops the connection mid-download (observed
+                # on Wasmer: SS downloads truncated ~0.5MB while VLESS
+                # completed). Crypto therefore runs in 8KB slices with a
+                # loop yield between them, and each slice is its own WS
+                # frame so the proxy sees steady progress.
+                pure = (ss_aead is not None
+                        and ss_aead.BACKEND == 'pure-python')
+
                 async def forward_ws_to_tcp():
                     try:
                         async for msg in websocket:
                             if msg.type == aiohttp.WSMsgType.BINARY:
-                                chunk = (decryptor.feed(msg.data)
-                                         if decryptor is not None else msg.data)
-                                if chunk:
-                                    writer.write(chunk)
-                                    if writer.transport.get_write_buffer_size() > 262144:
-                                        await writer.drain()
+                                if decryptor is None:
+                                    writer.write(msg.data)
+                                else:
+                                    # Decrypt slice by slice, yielding
+                                    # between slices on pure-Python crypto.
+                                    for i in range(0, len(msg.data), 8192):
+                                        piece = decryptor.feed(
+                                            msg.data[i:i + 8192])
+                                        if piece:
+                                            writer.write(piece)
+                                        if pure:
+                                            await asyncio.sleep(0)
+                                if writer.transport.get_write_buffer_size() > 262144:
+                                    await writer.drain()
+                                if pure and decryptor is not None:
+                                    await asyncio.sleep(0)
                     except Exception:
                         pass
                     finally:
@@ -472,12 +492,18 @@ class ProxyHandler:
                 async def forward_tcp_to_ws():
                     try:
                         while True:
-                            chunk = await reader.read(65536)
+                            chunk = await reader.read(
+                                16384 if encryptor is not None else 65536)
                             if not chunk:
                                 break
-                            if encryptor is not None:
-                                chunk = encryptor.encrypt(chunk)
-                            await websocket.send_bytes(chunk)
+                            if encryptor is None:
+                                await websocket.send_bytes(chunk)
+                            else:
+                                for i in range(0, len(chunk), 8192):
+                                    await websocket.send_bytes(
+                                        encryptor.encrypt(chunk[i:i + 8192]))
+                                    if pure:
+                                        await asyncio.sleep(0)
                     except Exception:
                         pass
                     finally:
@@ -581,7 +607,8 @@ async def websocket_handler(request):
         pass
     ed_proto, ed_payload = _early_data(request)
     ws = web.WebSocketResponse(
-        protocols=[ed_proto] if ed_proto else ())
+        protocols=[ed_proto] if ed_proto else (),
+        heartbeat=20, max_msg_size=16 * 1024 * 1024)
     await ws.prepare(request)
     CUUID = UUID.replace('-', '')
     path = request.path
