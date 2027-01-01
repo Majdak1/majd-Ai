@@ -12,6 +12,7 @@ import aiohttp
 import logging
 import ipaddress
 import subprocess
+import time
 from aiohttp import web
 try:
     import ss_aead
@@ -130,28 +131,114 @@ async def get_ip():
         Tls = 'tls'
         CurrentPort = 443
 
+# DNS cache: host -> (resolved, expiry). Positive answers cached for the
+# record TTL (clamped 60-600s); DoH failures cached briefly (60s) so a
+# broken DoH path is not retried on every connection. Entries are dropped
+# if connecting to a cached address fails (see open_target).
+_dns_cache = {}
+_dns_session = None
+
 async def resolve_host(host: str) -> str:
+    global _dns_session
     try:
         ipaddress.ip_address(host)
         return host
-    except:
+    except Exception:
         pass
-    
-    for dns_server in DNS_SERVERS:
+    now = time.monotonic()
+    hit = _dns_cache.get(host)
+    if hit is not None and hit[1] > now:
+        return hit[0]
+    resolved = host
+    ttl = 60  # fallback / negative cache
+    try:
+        if _dns_session is None or _dns_session.closed:
+            _dns_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=5))
+        url = f'https://dns.google/resolve?name={host}&type=A'
+        async with _dns_session.get(url) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                if data.get('Status') == 0 and data.get('Answer'):
+                    for answer in data['Answer']:
+                        if answer.get('type') == 1:
+                            resolved = answer.get('data')
+                            ttl = max(60, min(600, int(answer.get('TTL', 300))))
+                            break
+    except Exception:
+        pass
+    if len(_dns_cache) > 4096:
+        _dns_cache.clear()
+    _dns_cache[host] = (resolved, now + ttl)
+    return resolved
+
+def _set_nodelay(writer):
+    try:
+        sock = writer.transport.get_extra_info('socket')
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
+async def open_target(host: str, port: int):
+    """Connect to host:port via cached DNS; on failure with a cached IP,
+    invalidate and retry once with the hostname (system resolver)."""
+    resolved = await resolve_host(host)
+    try:
+        reader, writer = await asyncio.open_connection(resolved, port)
+    except OSError:
+        if resolved == host:
+            raise
+        _dns_cache.pop(host, None)
+        reader, writer = await asyncio.open_connection(host, port)
+    _set_nodelay(writer)
+    return reader, writer
+
+async def relay_ws_tcp(websocket, reader, writer, initial: bytes = b''):
+    """Bidirectional WS<->TCP relay with 64KB reads and drain only when
+    the write buffer grows large. Ends (and cleans up) as soon as either
+    direction finishes, instead of waiting for both."""
+    if initial:
+        writer.write(initial)
+        if writer.transport.get_write_buffer_size() > 262144:
+            await writer.drain()
+
+    async def ws_to_tcp():
         try:
-            async with aiohttp.ClientSession() as session:
-                url = f'https://dns.google/resolve?name={host}&type=A'
-                async with session.get(url, timeout=5) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get('Status') == 0 and data.get('Answer'):
-                            for answer in data['Answer']:
-                                if answer.get('type') == 1:
-                                    return answer.get('data')
-        except:
-            continue
-    
-    return host  # 如果解析失败，返回原始域名
+            async for msg in websocket:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    writer.write(msg.data)
+                    if writer.transport.get_write_buffer_size() > 262144:
+                        await writer.drain()
+        except Exception:
+            pass
+
+    async def tcp_to_ws():
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                await websocket.send_bytes(data)
+        except Exception:
+            pass
+
+    tasks = [asyncio.ensure_future(ws_to_tcp()),
+             asyncio.ensure_future(tcp_to_ws())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            writer.close()
+        except Exception:
+            pass
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 class ProxyHandler:
     def __init__(self, uuid: str):
@@ -207,45 +294,11 @@ class ProxyHandler:
                 return False
             
             await websocket.send_bytes(bytes([0, 0]))
-            
-            resolved_host = await resolve_host(host)
-            
+
             try:
-                reader, writer = await asyncio.open_connection(resolved_host, port)
-                
-                # 发送剩余数据
-                if i < len(first_msg):
-                    writer.write(first_msg[i:])
-                    await writer.drain()
-                
-                # 双向转发
-                async def forward_ws_to_tcp():
-                    try:
-                        async for msg in websocket:
-                            if msg.type == aiohttp.WSMsgType.BINARY:
-                                writer.write(msg.data)
-                                await writer.drain()
-                    except:
-                        pass
-                    finally:
-                        writer.close()
-                        await writer.wait_closed()
-                
-                async def forward_tcp_to_ws():
-                    try:
-                        while True:
-                            data = await reader.read(4096)
-                            if not data:
-                                break
-                            await websocket.send_bytes(data)
-                    except:
-                        pass
-                
-                await asyncio.gather(
-                    forward_ws_to_tcp(),
-                    forward_tcp_to_ws()
-                )
-                
+                reader, writer = await open_target(host, port)
+                await relay_ws_tcp(websocket, reader, writer, first_msg[i:])
+
             except Exception as e:
                 if DEBUG:
                     logger.error(f"Connection error: {e}")
@@ -322,43 +375,10 @@ class ProxyHandler:
                 await websocket.close()
                 return False
             
-            # 连接目标
-            resolved_host = await resolve_host(host)
-            
             try:
-                reader, writer = await asyncio.open_connection(resolved_host, port)
-                
-                if offset < len(first_msg):
-                    writer.write(first_msg[offset:])
-                    await writer.drain()
-                
-                async def forward_ws_to_tcp():
-                    try:
-                        async for msg in websocket:
-                            if msg.type == aiohttp.WSMsgType.BINARY:
-                                writer.write(msg.data)
-                                await writer.drain()
-                    except:
-                        pass
-                    finally:
-                        writer.close()
-                        await writer.wait_closed()
-                
-                async def forward_tcp_to_ws():
-                    try:
-                        while True:
-                            data = await reader.read(4096)
-                            if not data:
-                                break
-                            await websocket.send_bytes(data)
-                    except:
-                        pass
-                
-                await asyncio.gather(
-                    forward_ws_to_tcp(),
-                    forward_tcp_to_ws()
-                )
-                
+                reader, writer = await open_target(host, port)
+                await relay_ws_tcp(websocket, reader, writer, first_msg[offset:])
+
             except Exception as e:
                 if DEBUG:
                     logger.error(f"Connection error: {e}")
@@ -425,9 +445,8 @@ class ProxyHandler:
                 await websocket.close()
                 return False
             encryptor = ss_aead.SSEncryptor(UUID) if decryptor is not None else None
-            resolved_host = await resolve_host(host)
             try:
-                reader, writer = await asyncio.open_connection(resolved_host, port)
+                reader, writer = await open_target(host, port)
                 if offset < len(data):
                     writer.write(data[offset:])
                     await writer.drain()
@@ -523,25 +542,65 @@ class ProxyHandler:
             return await self.handle_shadowsocks(websocket, raw)
         return False
 
+def _early_data(request):
+    """Xray/sing-box WS early data: the client puts ?ed=N in its config
+    path (stripped before dialing) and sends the first payload
+    base64url-encoded in Sec-WebSocket-Protocol. Returns
+    (protocol_to_echo, payload) or (None, None). Only accepted when the
+    payload plausibly starts a known protocol for this UUID, so ordinary
+    subprotocol negotiation is unaffected."""
+    proto = request.headers.get('Sec-WebSocket-Protocol', '').strip()
+    if not proto or len(proto) > 4096:
+        return None, None
+    try:
+        payload = base64.urlsafe_b64decode(proto + '=' * (-len(proto) % 4))
+    except Exception:
+        return None, None
+    if not payload or len(payload) > 2048:
+        return None, None
+    uuid_bytes = bytes.fromhex(UUID.replace('-', ''))
+    is_vless = len(payload) > 17 and payload[0] == 0 and payload[1:17] == uuid_bytes
+    is_trojan = len(payload) >= 58 and payload[:56] in (
+        hashlib.sha224(UUID.encode()).hexdigest().encode(),
+        hashlib.sha224(UUID.replace('-', '').encode()).hexdigest().encode())
+    is_ss = payload[0] in (1, 3, 4) and len(payload) >= 7
+    # SS plaintext/AEAD first bytes are ambiguous; require the stronger
+    # VLESS/Trojan checks, or an explicit ?ed= in the request.
+    if is_vless or is_trojan or (is_ss and 'ed' in request.query):
+        return proto, payload
+    return None, None
+
 async def websocket_handler(request):
-    ws = web.WebSocketResponse()
+    # TCP_NODELAY on the client-facing socket: small WS frames (ping,
+    # game traffic) should not wait for Nagle coalescing.
+    try:
+        sock = request.transport.get_extra_info('socket')
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    ed_proto, ed_payload = _early_data(request)
+    ws = web.WebSocketResponse(
+        protocols=[ed_proto] if ed_proto else ())
     await ws.prepare(request)
     CUUID = UUID.replace('-', '')
     path = request.path
-    
+
     if f'/{WSPATH}' not in path:
         await ws.close()
         return ws
-    
+
     proxy = ProxyHandler(CUUID)
-    
+
     try:
-        first_msg = await asyncio.wait_for(ws.receive(), timeout=5)
-        if first_msg.type != aiohttp.WSMsgType.BINARY:
-            await ws.close()
-            return ws
-        
-        msg_data = first_msg.data
+        if ed_payload is not None:
+            msg_data = ed_payload
+        else:
+            first_msg = await asyncio.wait_for(ws.receive(), timeout=5)
+            if first_msg.type != aiohttp.WSMsgType.BINARY:
+                await ws.close()
+                return ws
+            msg_data = first_msg.data
         
         # 尝试VLS
         if len(msg_data) > 17 and msg_data[0] == 0:
@@ -587,8 +646,8 @@ async def http_handler(request):
         ss_tls_param = 'tls;' if Tls == 'tls' else ''
         
         # 生成配置链接
-        vless_url = f"vless://{UUID}@{CurrentDomain}:{CurrentPort}?encryption=none&security={tls_param}&sni={CurrentDomain}&fp=chrome&type=ws&host={CurrentDomain}&path=%2F{WSPATH}#{name_part}"
-        trojan_url = f"trojan://{UUID}@{CurrentDomain}:{CurrentPort}?security={tls_param}&sni={CurrentDomain}&fp=chrome&type=ws&host={CurrentDomain}&path=%2F{WSPATH}#{name_part}"
+        vless_url = f"vless://{UUID}@{CurrentDomain}:{CurrentPort}?encryption=none&security={tls_param}&sni={CurrentDomain}&fp=chrome&type=ws&host={CurrentDomain}&path=%2F{WSPATH}%3Fed%3D2048#{name_part}"
+        trojan_url = f"trojan://{UUID}@{CurrentDomain}:{CurrentPort}?security={tls_param}&sni={CurrentDomain}&fp=chrome&type=ws&host={CurrentDomain}&path=%2F{WSPATH}%3Fed%3D2048#{name_part}"
         
         ss_method = 'chacha20-ietf-poly1305' if ss_aead is not None else 'none'
         ss_method_password = base64.urlsafe_b64encode(f"{ss_method}:{UUID}".encode()).decode().rstrip('=')
@@ -751,6 +810,8 @@ async def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if _dns_session is not None and not _dns_session.closed:
+            await _dns_session.close()
         await runner.cleanup()
 
 if __name__ == '__main__':
