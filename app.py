@@ -13,6 +13,10 @@ import logging
 import ipaddress
 import subprocess
 from aiohttp import web
+try:
+    import ss_aead
+except Exception:
+    ss_aead = None
 
 # 环境变量
 UUID = os.environ.get('UUID', '7bd180e8-1142-4387-93f5-03e8d750a896')   # 节点UUID
@@ -366,97 +370,158 @@ class ProxyHandler:
                 logger.error(f"Tro handler error: {e}")
             return False
     
-    async def handle_shadowsocks(self, websocket, first_msg: bytes) -> bool:
-        """处理ss协议"""
-        try:
-            if len(first_msg) < 7:
-                return False
-            
-            offset = 0
-            atyp = first_msg[offset]
+    @staticmethod
+    def _ss_parse_header(data: bytes):
+        """Return (host, port, offset), None if invalid, 'incomplete' if short."""
+        if not data:
+            return 'incomplete'
+        atyp = data[0]
+        offset = 1
+        if atyp == 1:
+            if len(data) < offset + 4 + 2:
+                return 'incomplete'
+            host = '.'.join(str(b) for b in data[offset:offset+4])
+            offset += 4
+        elif atyp == 3:
+            if len(data) < offset + 1:
+                return 'incomplete'
+            host_len = data[offset]
             offset += 1
-            
-            # 解析地址
-            host = ''
-            if atyp == 1:  # IPv4
-                if offset + 4 > len(first_msg):
-                    return False
-                host = '.'.join(str(b) for b in first_msg[offset:offset+4])
-                offset += 4
-            elif atyp == 3:  # 域名
-                if offset >= len(first_msg):
-                    return False
-                host_len = first_msg[offset]
-                offset += 1
-                if offset + host_len > len(first_msg):
-                    return False
-                host = first_msg[offset:offset+host_len].decode()
-                offset += host_len
-            elif atyp == 4:  # IPv6
-                if offset + 16 > len(first_msg):
-                    return False
-                host = ':'.join(f'{(first_msg[j] << 8) + first_msg[j+1]:04x}' 
-                              for j in range(offset, offset+16, 2))
-                offset += 16
-            else:
+            if host_len == 0:
+                return None
+            if len(data) < offset + host_len + 2:
+                return 'incomplete'
+            try:
+                host = data[offset:offset+host_len].decode()
+            except UnicodeDecodeError:
+                return None
+            offset += host_len
+        elif atyp == 4:
+            if len(data) < offset + 16 + 2:
+                return 'incomplete'
+            host = ':'.join(f'{(data[j] << 8) + data[j+1]:04x}'
+                            for j in range(offset, offset+16, 2))
+            offset += 16
+        else:
+            return None
+        port = struct.unpack('!H', data[offset:offset+2])[0]
+        offset += 2
+        if port == 0:
+            return None
+        return (host, port, offset)
+
+    async def handle_shadowsocks(self, websocket, first_msg: bytes,
+                                 decryptor=None, plain_prefix: bytes = None) -> bool:
+        """SS over WS. AEAD (chacha20-ietf-poly1305) when decryptor is given
+        (plain_prefix = already-decrypted header+payload); otherwise the
+        legacy plaintext 'none' mode, kept for existing manual configs."""
+        try:
+            data = plain_prefix if plain_prefix is not None else first_msg
+            parsed = self._ss_parse_header(data)
+            if parsed is None or parsed == 'incomplete':
                 return False
-            
-            if offset + 2 > len(first_msg):
-                return False
-            port = struct.unpack('!H', first_msg[offset:offset+2])[0]
-            offset += 2
-            
+            host, port, offset = parsed
             if is_blocked_domain(host):
                 await websocket.close()
                 return False
-            
-            # 连接目标
+            encryptor = ss_aead.SSEncryptor(UUID) if decryptor is not None else None
             resolved_host = await resolve_host(host)
-            
             try:
                 reader, writer = await asyncio.open_connection(resolved_host, port)
-                
-                if offset < len(first_msg):
-                    writer.write(first_msg[offset:])
+                if offset < len(data):
+                    writer.write(data[offset:])
                     await writer.drain()
-                
+
                 async def forward_ws_to_tcp():
                     try:
                         async for msg in websocket:
                             if msg.type == aiohttp.WSMsgType.BINARY:
-                                writer.write(msg.data)
-                                await writer.drain()
-                    except:
+                                chunk = (decryptor.feed(msg.data)
+                                         if decryptor is not None else msg.data)
+                                if chunk:
+                                    writer.write(chunk)
+                                    if writer.transport.get_write_buffer_size() > 262144:
+                                        await writer.drain()
+                    except Exception:
                         pass
                     finally:
-                        writer.close()
-                        await writer.wait_closed()
-                
+                        try:
+                            writer.close()
+                        except Exception:
+                            pass
+
                 async def forward_tcp_to_ws():
                     try:
                         while True:
-                            data = await reader.read(4096)
-                            if not data:
+                            chunk = await reader.read(65536)
+                            if not chunk:
                                 break
-                            await websocket.send_bytes(data)
-                    except:
+                            if encryptor is not None:
+                                chunk = encryptor.encrypt(chunk)
+                            await websocket.send_bytes(chunk)
+                    except Exception:
                         pass
-                
-                await asyncio.gather(
-                    forward_ws_to_tcp(),
-                    forward_tcp_to_ws()
-                )
-                
+                    finally:
+                        try:
+                            await websocket.close()
+                        except Exception:
+                            pass
+
+                await asyncio.gather(forward_ws_to_tcp(), forward_tcp_to_ws())
             except Exception as e:
                 if DEBUG:
                     logger.error(f"Connection error: {e}")
-            
             return True
-            
         except Exception as e:
             if DEBUG:
                 logger.error(f"Shadowsocks handler error: {e}")
             return False
+
+    async def handle_ss_dispatch(self, websocket, first_msg: bytes) -> bool:
+        """Try AEAD first (authenticated, so no false positives); fall back
+        to legacy plaintext when authentication fails. Buffers fragmented
+        first frames until the first AEAD chunk can be verified."""
+        if ss_aead is None:
+            if first_msg and first_msg[0] in (1, 3, 4):
+                return await self.handle_shadowsocks(websocket, first_msg)
+            return False
+        decryptor = ss_aead.SSDecryptor(UUID)
+        raw_parts = [first_msg]
+        plain = b''
+        msg = first_msg
+        for attempt in range(128):
+            try:
+                plain += decryptor.feed(msg)
+            except ValueError:
+                break  # not AEAD -> plaintext fallback below
+            if plain:
+                parsed = self._ss_parse_header(plain)
+                if parsed is None:
+                    return False
+                if parsed != 'incomplete':
+                    return await self.handle_shadowsocks(
+                        websocket, first_msg, decryptor=decryptor,
+                        plain_prefix=plain)
+            # Need more bytes. If the length chunk already authenticated,
+            # this is certainly AEAD; otherwise it may be a small plaintext
+            # first frame, so wait only briefly before falling back.
+            confirmed = decryptor._want is not None
+            timeout = 5 if confirmed else 1
+            try:
+                nxt = await asyncio.wait_for(websocket.receive(), timeout=timeout)
+            except asyncio.TimeoutError:
+                break
+            if nxt.type != aiohttp.WSMsgType.BINARY:
+                return False
+            msg = nxt.data
+            raw_parts.append(msg)
+            if sum(len(x) for x in raw_parts) > 1048576:
+                return False
+        # Plaintext fallback: replay everything already received as one stream.
+        raw = b''.join(raw_parts)
+        if raw and raw[0] in (1, 3, 4):
+            return await self.handle_shadowsocks(websocket, raw)
+        return False
 
 async def websocket_handler(request):
     ws = web.WebSocketResponse()
@@ -488,9 +553,9 @@ async def websocket_handler(request):
             if await proxy.handle_trojan(ws, msg_data):
                 return ws
         
-        # 尝试ss
-        if len(msg_data) > 0 and msg_data[0] in (1, 3, 4):
-            if await proxy.handle_shadowsocks(ws, msg_data):
+        # 尝试ss (AEAD first, plaintext fallback)
+        if len(msg_data) > 0:
+            if await proxy.handle_ss_dispatch(ws, msg_data):
                 return ws
         
         await ws.close()
@@ -525,7 +590,8 @@ async def http_handler(request):
         vless_url = f"vless://{UUID}@{CurrentDomain}:{CurrentPort}?encryption=none&security={tls_param}&sni={CurrentDomain}&fp=chrome&type=ws&host={CurrentDomain}&path=%2F{WSPATH}#{name_part}"
         trojan_url = f"trojan://{UUID}@{CurrentDomain}:{CurrentPort}?security={tls_param}&sni={CurrentDomain}&fp=chrome&type=ws&host={CurrentDomain}&path=%2F{WSPATH}#{name_part}"
         
-        ss_method_password = base64.b64encode(f"none:{UUID}".encode()).decode()
+        ss_method = 'chacha20-ietf-poly1305' if ss_aead is not None else 'none'
+        ss_method_password = base64.urlsafe_b64encode(f"{ss_method}:{UUID}".encode()).decode().rstrip('=')
         ss_url = f"ss://{ss_method_password}@{CurrentDomain}:{CurrentPort}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D{CurrentDomain};path%3D%2F{WSPATH};{ss_tls_param}sni%3D{CurrentDomain};skip-cert-verify%3Dtrue;mux%3D0#{name_part}"
         
         subscription = f"{vless_url}\n{trojan_url}\n{ss_url}"
@@ -670,6 +736,7 @@ async def main():
     site = web.TCPSite(runner, '0.0.0.0', actual_port)
     await site.start()
     logger.info(f"✅ server is running on port {actual_port}")
+    logger.info(f"SS AEAD backend: {ss_aead.BACKEND if ss_aead else 'unavailable (plaintext only)'}")
     asyncio.create_task(run_nezha())
     async def delayed_cleanup():
         await asyncio.sleep(180)
